@@ -4,7 +4,7 @@
 // Everything runs in the browser, so files never leave the user's computer.
 // Heavy libraries load only when a conversion starts.
 
-import { pdfToTables } from './pdfTables';
+import { pdfToTables, pdfToLines } from './pdfTables';
 
 export const FORMATS = {
   pdf: { label: 'PDF', ext: 'pdf' },
@@ -419,6 +419,17 @@ export async function convert(files, target) {
 export async function extractText(file) {
   const kind = kindOf(file);
   if (!kind || kind === 'image') return '';
+  // PDFs: read plain lines in reading order (the table layout used for conversion
+  // splits sentences into cells, which made summaries worse).
+  if (kind === 'pdf') {
+    const pdf = await openPdf(file);
+    const pages = await pdfToLines(pdf);
+    return pages
+      .map((lines) => lines.map((l) => l.replace(/\s{3,}/g, ' ').trim()).filter(Boolean).join('\n'))
+      .filter(Boolean)
+      .join('\n\n')
+      .trim();
+  }
   const doc = await readFile(file);
   return doc.sections
     .map((s) => {

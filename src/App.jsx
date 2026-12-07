@@ -9,7 +9,7 @@ import {
   Network, Sliders, GraduationCap, Briefcase, Award, Bot, Send
 } from 'lucide-react';
 import ConvertTab from './ConvertTab';
-import { chat, excerpt } from './ai';
+import { chat, excerpt, sampleText } from './ai';
 import { extractText } from './converters';
 
 
@@ -176,7 +176,14 @@ Core Specifications:
   useEffect(() => {
     if (user && user.email) {
       const userStorageKey = `clouddoc_docs_${user.email.toLowerCase()}`;
-      localStorage.setItem(userStorageKey, JSON.stringify(documents));
+      try {
+        localStorage.setItem(userStorageKey, JSON.stringify(documents));
+      } catch (err) {
+        // Browser storage is full: keep the summaries, drop the stored full text of older files.
+        try {
+          localStorage.setItem(userStorageKey, JSON.stringify(documents.map((d, i) => (i < 3 ? d : { ...d, content: (d.content || '').slice(0, 4000) }))));
+        } catch (e) { console.warn('Could not save documents to browser storage', e); }
+      }
     }
   }, [documents, user]);
 
@@ -248,13 +255,125 @@ Core Specifications:
     return { text: 'Strong password', color: 'bg-emerald-500', score: 3 };
   }, [user.password]);
 
-  // REAL FILE UPLOAD HANDLER POWERED BY GROQ (GPT OSS 120B)
+  // ---------- DOCUMENT ANALYSIS (Groq via /api/chat) ----------
+  const ANALYSIS_PROMPT = `You are an expert document analyst. Read the document text the user sends and analyse ONLY what it actually says.
+Rules:
+- Use real names, numbers, dates, terms and facts from the text. Never invent content and never describe the document generically ("this document covers requirements...").
+- The text may be sampled from a long file; "[...]" marks skipped parts. Cover the whole document, not just the start.
+- detailedSummary: 180-350 words, plain text, organised as short labelled sections on separate lines (e.g. "Purpose:", "Key points:", "Numbers and facts:", "Conclusion:"), using "- " bullets where helpful.
+- briefSummary: exactly 2-3 sentences.
+- keyTakeaways: 5 specific points.
+- 5 flashcards and 5 MCQs testing facts from the text; vary which option index (0-3) is correct.
+Return ONLY one JSON object with exactly these keys:
+{"briefSummary":"","detailedSummary":"","keyTakeaways":[""],"adaptiveReading":{"beginner":"","college":"","professional":"","expert":""},"graphNodes":["main topic","concept","concept","concept","concept"],"knowledgeGaps":{"missingInfo":[""],"unansweredQuestions":[""],"improvements":[""]},"studyMode":{"flashcards":[{"question":"","answer":""}],"mcqs":[{"id":1,"question":"","options":["","","",""],"correct":0}]}}`;
+
+  const asText = (v) => {
+    if (v == null) return '';
+    if (typeof v === 'string') return v.trim();
+    if (Array.isArray(v)) return v.map(asText).filter(Boolean).map((t) => (t.startsWith('-') ? t : `- ${t}`)).join('\n');
+    if (typeof v === 'object') return Object.entries(v).map(([k, val]) => `${k}:\n${asText(val)}`).join('\n\n');
+    return String(v);
+  };
+  const asList = (v) => (Array.isArray(v) ? v.map(asText).filter(Boolean) : v ? [asText(v)] : []);
+
+  // Turn whatever the model returned into the exact shape the UI renders.
+  const normalizeAnalysis = (a) => {
+    const reading = a?.adaptiveReading || {};
+    const gaps = a?.knowledgeGaps || {};
+    const study = a?.studyMode || {};
+    const mcqs = (Array.isArray(study.mcqs) ? study.mcqs : [])
+      .map((q, i) => {
+        const options = asList(q?.options).slice(0, 4);
+        let correct = Number.isInteger(q?.correct) ? q.correct : options.indexOf(asText(q?.correct));
+        if (correct < 0 || correct >= options.length) correct = 0;
+        return { id: i + 1, question: asText(q?.question), options, correct };
+      })
+      .filter((q) => q.question && q.options.length >= 2);
+    return {
+      briefSummary: asText(a?.briefSummary),
+      detailedSummary: asText(a?.detailedSummary),
+      keyTakeaways: asList(a?.keyTakeaways),
+      adaptiveReading: {
+        beginner: asText(reading.beginner), college: asText(reading.college),
+        professional: asText(reading.professional), expert: asText(reading.expert),
+      },
+      graphNodes: asList(a?.graphNodes).slice(0, 8),
+      knowledgeGaps: {
+        missingInfo: asList(gaps.missingInfo),
+        unansweredQuestions: asList(gaps.unansweredQuestions),
+        improvements: asList(gaps.improvements),
+      },
+      studyMode: {
+        flashcards: (Array.isArray(study.flashcards) ? study.flashcards : [])
+          .map((f) => ({ question: asText(f?.question), answer: asText(f?.answer) }))
+          .filter((f) => f.question && f.answer),
+        mcqs,
+      },
+    };
+  };
+
+  const emptyAnalysis = (message) => ({
+    briefSummary: message,
+    detailedSummary: message,
+    keyTakeaways: [],
+    adaptiveReading: {},
+    graphNodes: [],
+    knowledgeGaps: { missingInfo: [], unansweredQuestions: [], improvements: [] },
+    studyMode: { flashcards: [], mcqs: [] },
+  });
+
+  const updateDoc = (id, patch) => setDocuments((prev) => prev.map((d) => (d.id === id ? { ...d, ...patch } : d)));
+
+  // Runs the AI analysis for one stored document and writes the result back into it.
+  const analyzeDoc = async (id, fileName, content) => {
+    if (!content || content.split(/\s+/).filter(Boolean).length < 5) {
+      updateDoc(id, {
+        status: 'No text found',
+        ...emptyAnalysis(`No readable text was found in "${fileName}". If it is a scanned PDF or a photo of a page, save it as a text PDF or Word file (or run OCR) and upload it again.`),
+      });
+      return false;
+    }
+    updateDoc(id, { status: 'Analyzing' });
+    try {
+      const result = await chat(
+        [
+          { role: 'system', content: ANALYSIS_PROMPT },
+          { role: 'user', content: `Document title: ${fileName}\n\nDocument text:\n${sampleText(content)}` },
+        ],
+        { json: true, onWait: (s) => triggerToast(`AI is busy, retrying in ${s}s...`) }
+      );
+      const analysis = normalizeAnalysis(result);
+      if (!analysis.detailedSummary && !analysis.briefSummary) throw new Error('The AI returned an empty summary');
+      if (!analysis.briefSummary) analysis.briefSummary = analysis.detailedSummary.split(/(?<=\.)\s/).slice(0, 2).join(' ');
+      if (!analysis.detailedSummary) analysis.detailedSummary = analysis.briefSummary;
+      updateDoc(id, { status: 'Indexed', analysisError: null, ...analysis });
+      return true;
+    } catch (err) {
+      console.error('Document analysis failed:', err);
+      updateDoc(id, {
+        status: 'Analysis failed',
+        analysisError: err.message,
+        ...emptyAnalysis(`AI analysis failed: ${err.message}. Use "Retry analysis" to try again.`),
+      });
+      return false;
+    }
+  };
+
+  const handleRetryAnalysis = async () => {
+    if (!selectedDoc?.id || !selectedDoc.content) return;
+    triggerToast('Re-analysing document...');
+    const ok = await analyzeDoc(selectedDoc.id, selectedDoc.name, selectedDoc.content);
+    triggerToast(ok ? 'Analysis complete!' : 'Analysis failed again. Please try in a minute.');
+  };
+
+  // REAL FILE UPLOAD HANDLER: extract text in the browser, then analyse it with Groq
   const handleFileUpload = async (e) => {
-    const files = Array.from(e.target.files);
+    const files = Array.from(e.target.files || []);
+    e.target.value = ''; // allow uploading the same file again
     if (!files.length) return;
 
     triggerToast('Reading and analyzing your document...');
-    let aiAnalysisFailed = false;
+    let failed = 0;
 
     for (const file of files) {
       const fileSizeInMB = parseFloat((file.size / (1024 * 1024)).toFixed(2));
@@ -269,107 +388,27 @@ Core Specifications:
       const words = content ? content.split(/\s+/).filter(Boolean).length : 0;
       const avgWordLen = words ? content.replace(/\s+/g, '').length / words : 0;
 
-      let aiAnalysis = null;
-      try {
-        aiAnalysis = await chat([
-            {
-              role: 'system',
-              content: `You are an expert AI document auditor. Analyze the document text provided by the user (fall back to the title only if no text is given). Every summary, takeaway, flashcard and MCQ must come from the actual content, with real names, numbers and facts from it. Generate 5 flashcards and 5 MCQs, and vary which option index is correct. Return ONLY a valid JSON object formatted strictly as:
-{
-  "briefSummary": "Concise 2-sentence summary tailored to this specific file topic.",
-  "detailedSummary": "Structured overview covering the document core goals, specs, and components.",
-  "keyTakeaways": ["Key takeaway 1 specific to this file", "Key takeaway 2", "Key takeaway 3"],
-  "adaptiveReading": {
-    "beginner": "Simple explanation using everyday analogies specific to this document.",
-    "college": "Academic explanation detailing underlying concepts and terms.",
-    "professional": "Business, SLA, operational risk, and implementation perspective.",
-    "expert": "In-depth technical breakdown, specifications, and architecture."
-  },
-  "graphNodes": ["Main Concept", "Node 1", "Node 2", "Node 3"],
-  "knowledgeGaps": {
-    "missingInfo": ["Specific missing item 1 for this document topic", "Specific missing item 2"],
-    "unansweredQuestions": ["Specific unresolved question 1", "Specific unresolved question 2"],
-    "improvements": ["Actionable recommendation 1", "Actionable recommendation 2"]
-  },
-  "studyMode": {
-    "flashcards": [
-      {"question": "What is the core focus of ${fileName}?", "answer": "Detailed answer explaining the main purpose of ${fileName}."},
-      {"question": "What primary requirement is specified in ${fileName}?", "answer": "Explanation of system specs and operational rules."}
-    ],
-    "mcqs": [
-      {
-        "id": 1,
-        "question": "Which main feature or component is highlighted in ${fileName}?",
-        "options": ["Primary Feature / Module", "Database Schema", "Unrelated Framework", "Legacy Protocol"],
-        "correct": 0
-      },
-      {
-        "id": 2,
-        "question": "What key metric or goal is emphasized in the document?",
-        "options": ["High performance / Quality target", "Low bandwidth quota", "Manual review process", "Static caching"],
-        "correct": 0
-      }
-    ]
-  }
-}`
-            },
-            {
-              role: 'user',
-              content: `Document title: ${fileName}\n\nDocument text:\n${excerpt(content) || '(no extractable text)'}`
-            }
-          ], { json: true });
-      } catch (err) {
-        console.error("Groq GPT OSS 120B Error:", err);
-        aiAnalysisFailed = true;
-      }
-
+      const id = Date.now() + Math.random();
       const newDoc = {
-        id: Date.now() + Math.random(),
+        id,
         name: fileName,
-        sizeMB: fileSizeInMB > 0 ? fileSizeInMB : 0.6,
+        sizeMB: fileSizeInMB > 0 ? fileSizeInMB : 0.01,
         date: new Date().toISOString().split('T')[0],
         tag: /\.pdf$/i.test(fileName) ? 'PDF File' : /\.pptx$/i.test(fileName) ? 'Presentation' : /\.(xlsx|xls|csv)$/i.test(fileName) ? 'Spreadsheet' : 'Document',
-        status: 'Indexed',
+        status: 'Analyzing',
         readTime: `${Math.max(1, Math.round(words / 200))} min read`,
         wordCount: words,
         complexity: avgWordLen > 6 ? 'Advanced' : avgWordLen > 5 ? 'Intermediate' : 'Beginner',
-        content: content.slice(0, 30000),
-        briefSummary: aiAnalysis?.briefSummary || `Executive summary for ${fileName}: Outlines core specifications and project scope.`,
-        detailedSummary: aiAnalysis?.detailedSummary || `Detailed analysis for ${fileName}: Covers system requirements, workflows, and operational rules.`,
-        keyTakeaways: aiAnalysis?.keyTakeaways || [`Custom file "${fileName}" processed successfully into vector store.`, 'Structured sections indexed for fast AI retrieval.'],
-        adaptiveReading: aiAnalysis?.adaptiveReading || {
-          beginner: `This document (${fileName}) explains key project guidelines using simple step-by-step concepts.`,
-          college: `An academic summary of ${fileName} detailing structural workflows and requirements.`,
-          professional: `Enterprise evaluation of ${fileName} focusing on operational scalability and SLA constraints.`,
-          expert: `Low-level technical breakdown of ${fileName} emphasizing system architecture.`
-        },
-        graphNodes: aiAnalysis?.graphNodes || [fileName, 'System Architecture', 'Core Features', 'Tech Stack'],
-        knowledgeGaps: aiAnalysis?.knowledgeGaps || {
-          missingInfo: [`The document explains workflows in "${fileName}" but omits cloud cost estimates.`],
-          unansweredQuestions: [`What are the concrete scalability limits when requests exceed thresholds?`],
-          improvements: ['Add a financial analysis section addressing cost vs performance trade-offs.']
-        },
-        studyMode: aiAnalysis?.studyMode || {
-          flashcards: [
-            { question: `What is the core focus of ${fileName}?`, answer: `Outlines system specifications and core architecture for ${fileName}.` },
-            { question: `What requirements are specified in ${fileName}?`, answer: `Standard high-availability configurations and vector processing pipelines.` }
-          ],
-          mcqs: [
-            {
-              id: 1,
-              question: `Which architectural component is primary in ${fileName}?`,
-              options: ['Core System Architecture', 'Static File Indexing', 'Linear Scripting', 'Legacy Protocols'],
-              correct: 0
-            }
-          ]
-        }
+        content: content.slice(0, 40000),
+        ...emptyAnalysis('Analysing this document with AI, please wait...'),
       };
 
       setDocuments(prev => [newDoc, ...prev]);
-      setSelectedDocId(newDoc.id);
+      setSelectedDocId(id);
+      if (!(await analyzeDoc(id, fileName, content))) failed++;
     }
 
-    triggerToast(aiAnalysisFailed ? 'Saved, but AI analysis failed. Check the server key.' : 'GPT OSS 120B Analysis Complete!');
+    triggerToast(failed ? `${failed} file(s) could not be analysed. Open it and press Retry analysis.` : 'AI analysis complete!');
   };
 
   const handleDeleteDoc = (id) => {
@@ -381,7 +420,7 @@ Core Specifications:
     if (!selectedDoc.name) return;
     let content = selectedDoc.detailedSummary;
     if (summaryFormat === 'brief') content = selectedDoc.briefSummary;
-    if (summaryFormat === 'takeaways') content = selectedDoc.keyTakeaways?.join('\n') || '';
+    if (summaryFormat === 'takeaways') content = selectedDoc.keyTakeaways?.map((t) => `- ${t}`).join('\n') || '';
 
     navigator.clipboard.writeText(content);
     triggerToast('Summary copied to clipboard!');
@@ -393,7 +432,7 @@ Core Specifications:
       `Summary Mode: ${summaryFormat.toUpperCase()}\n` +
       `Reading Time: ${selectedDoc.readTime}\n` +
       `Complexity: ${selectedDoc.complexity}\n\n` +
-      `${selectedDoc.detailedSummary}`;
+      `${summaryFormat === 'brief' ? selectedDoc.briefSummary : summaryFormat === 'takeaways' ? (selectedDoc.keyTakeaways || []).map((t) => `- ${t}`).join('\n') : selectedDoc.detailedSummary}`;
 
     const element = document.createElement("a");
     const file = new Blob([content], { type: 'text/plain' });
@@ -1219,6 +1258,11 @@ Core Specifications:
                     </div>
 
                     <div className="flex items-center gap-2">
+                      {(selectedDoc.status === 'Analysis failed' || selectedDoc.status === 'Indexed') && selectedDoc.content && (
+                        <button onClick={handleRetryAnalysis} className="p-2 hover:bg-slate-800 text-slate-400 hover:text-white rounded-lg transition-colors" title={selectedDoc.status === 'Analysis failed' ? 'Retry analysis' : 'Re-run analysis'}>
+                          <RefreshCw className="w-4 h-4" />
+                        </button>
+                      )}
                       <button onClick={handleCopySummary} className="p-2 hover:bg-slate-800 text-slate-400 hover:text-white rounded-lg transition-colors" title="Copy Summary">
                         <Copy className="w-4 h-4" />
                       </button>
@@ -1248,6 +1292,12 @@ Core Specifications:
                     ))}
                   </div>
 
+                  {selectedDoc.status === 'Analyzing' && (
+                    <p className="text-xs text-indigo-300 flex items-center gap-2"><RefreshCw className="w-3 h-3 animate-spin" /> Analysing with AI...</p>
+                  )}
+                  {selectedDoc.status === 'Analysis failed' && (
+                    <button onClick={handleRetryAnalysis} className="text-xs bg-red-600/20 text-red-300 border border-red-700/50 px-3 py-1.5 rounded-lg">Retry analysis</button>
+                  )}
                   <div className="p-4 bg-slate-950 rounded-lg border border-slate-800/80 text-xs text-slate-300 whitespace-pre-line leading-relaxed">
                     {summaryFormat === 'brief' && selectedDoc.briefSummary}
                     {summaryFormat === 'detailed' && selectedDoc.detailedSummary}
